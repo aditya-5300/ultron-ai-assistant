@@ -39,4 +39,4 @@ export interface HealthArticle { id: string; title: string; symptoms: string[]; 
 export interface HealthConfig { enabled: boolean; intervalSeconds: number; retentionDays: number; }
 export interface HealthEvent { id: string; time: string; kind: string; detail: string; }
 export interface HealthWorker { pid?: number; heartbeat?: number; status?: string; error?: string | null; }
-export interface HealthState { config: HealthConfig; worker: HealthWorker; collectorAlive: boolean; stale: boolean; latest: HealthSample | null; history: HealthSample[]; issues: HealthIssue[]; events: HealthEvent[]; analyses: Array<{ id: string; time: string; text: string }>; kb: HealthArticle[]; totalSamples: number; }
+export interface HealthState { config: HealthConfig; worker: HealthWorker; collectorAlive: boolean; stale: boolean; freshness: "missing" | "invalid" | "future" | "stale" | "fresh"; latest: HealthSample | null; history: HealthSample[]; issues: HealthIssue[]; events: HealthEvent[]; analyses: Array<{ id: string; time: string; text: string }>; kb: HealthArticle[]; totalSamples: number; }

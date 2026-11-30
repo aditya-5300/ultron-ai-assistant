@@ -12,6 +12,9 @@ export function createStore(root?: string): {
   config(): HealthConfig;
   latest(): HealthSample | null;
   history(hours?: number, limit?: number): HealthSample[];
+  historyPage(options?: { afterTime?: string | null; afterId?: string | null; asOfTime?: string | null; limit?: number }): { rows: Array<{ valid: boolean; projected?: Record<string, unknown> }>; nextCursor: { time: string; id: string } | null; hasMore: boolean };
+  historyBounds(asOfTime?: string | null): { count: number; minTime: string | null; maxTime: string | null };
+  queueTrainingExport(request: { id: string; exportId: string; workerPid?: number; workerNonce?: string | null; requestedAt: string }): { ok: true; request: Record<string, unknown> } | { ok: false; reason: string };
   modelHistory(): HealthSample[];
   chartHistory(hours?: number): HealthSample[];
   getSample(id: string): HealthSample | null;
