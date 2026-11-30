@@ -32,12 +32,30 @@ try {
     $device = $batteries[0]
     $percent = Read-Number $device.EstimatedChargeRemaining
     if ($percent -gt 100) { $percent = $null }
-    $battery = [ordered]@{ present=$true; count=$batteries.Count; percent=$percent; acOnline=$null; charging=$null; discharging=$null; fullCapacity=$null; designCapacity=$null; capacitySource='unavailable'; cycles=$null }
+    $battery = [ordered]@{ present=$true; count=$batteries.Count; percent=$percent; acOnline=$null; charging=$null; discharging=$null; fullCapacity=$null; designCapacity=$null; capacitySource='unavailable'; cycles=$null; cyclesStatus='unavailable'; cyclesSource='none'; observedAt=[DateTime]::UtcNow.ToString('o') }
     try {
       $statuses = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus)
       $status = $statuses | Select-Object -First 1
       if ($status -and $batteries.Count -eq 1) { $battery.acOnline=[bool]$status.PowerOnline; $battery.charging=[bool]$status.Charging; $battery.discharging=[bool]$status.Discharging }
     } catch {}
+    try {
+      $cycleRows = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount -ErrorAction Stop)
+      if ($cycleRows.Count -gt 0 -and $batteries.Count -eq 1) {
+        $rawCycles = Read-Number $cycleRows[0].CycleCount
+        if ($null -ne $rawCycles -and $rawCycles -gt 0) {
+          $battery.cycles = [int]$rawCycles
+          $battery.cyclesStatus = 'ok'
+          $battery.cyclesSource = 'WMI BatteryCycleCount'
+        } else {
+          $battery.cyclesStatus = 'unsupported'
+          $battery.cyclesSource = 'WMI BatteryCycleCount (firmware reported 0)'
+        }
+      }
+    } catch {
+      $errMsg = $_.Exception.Message
+      $battery.cyclesStatus = if ($errMsg -match 'Access|Denied|Privilege') { 'permission_denied' } else { 'error' }
+      $battery.cyclesSource = 'WMI BatteryCycleCount'
+    }
     $result.battery = $battery
     $coverage.battery = if ($batteries.Count -eq 1) { 'ok: one battery; charge and power source may be partly unavailable' } else { 'partial: multiple batteries; first charge shown, no combined drain/capacity inference' }
   }
@@ -53,26 +71,53 @@ try {
   $result.powerPlan = @{ id=$planId; name=$planName }
   $coverage.powerPlan = 'ok'
 } catch { $coverage.powerPlan = 'unavailable: active power plan query failed' }
+# Query physical disk health every 30s; SMART temperature/wear may need elevated access on Windows.
+try {
+  $diskObsAt = [DateTime]::UtcNow.ToString('o')
+  $result.disks = @(Get-PhysicalDisk | ForEach-Object {
+    $disk = [ordered]@{
+      id=[string]$_.DeviceId
+      model=if ($_.FriendlyName) { [string]$_.FriendlyName } else { $null }
+      health=[string]$_.HealthStatus
+      media=[string]$_.MediaType
+      temperatureC=$null
+      wearPct=$null
+      uncorrectedErrors=$null
+      temperatureStatus='unsupported'
+      wearStatus='unsupported'
+      source='MSFT_PhysicalDisk / MSFT_StorageReliabilityCounter'
+      observedAt=$diskObsAt
+    }
+    try {
+      $reliability = $_ | Get-StorageReliabilityCounter -ErrorAction Stop
+      $temperature = Read-Number $reliability.Temperature
+      if ($null -ne $temperature -and $temperature -gt 0 -and $temperature -lt 150) {
+        $disk.temperatureC = $temperature
+        $disk.temperatureStatus = 'ok'
+      }
+      $wear = Read-Number $reliability.Wear
+      if ($null -ne $wear -and $wear -ge 0 -and $wear -le 100) {
+        $disk.wearPct = $wear
+        $disk.wearStatus = 'ok'
+      }
+      if ($null -ne $reliability.ReadErrorsUncorrected -and $null -ne $reliability.WriteErrorsUncorrected) {
+        $disk.uncorrectedErrors = [double]$reliability.ReadErrorsUncorrected + [double]$reliability.WriteErrorsUncorrected
+      }
+    } catch {
+      $errMsg = $_.Exception.Message
+      $st = if ($errMsg -match 'Access|Denied|Privilege') { 'permission_denied' } else { 'error' }
+      $disk.temperatureStatus = $st
+      $disk.wearStatus = $st
+    }
+    [pscustomobject]$disk
+  })
+  $coverage.disks = 'partial: Windows health available where supported; SMART temperature/wear/errors may need hardware support or privileges'
+} catch { $coverage.disks = 'unavailable: physical disk provider failed; no privileged retry attempted' }
 if ($Deep) {
   try {
     $result.volumes = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $_.Size -gt 0 } | ForEach-Object { @{ drive=$_.DeviceID; totalBytes=[double]$_.Size; freeBytes=[double]$_.FreeSpace; freePct=[double]$_.FreeSpace / [double]$_.Size * 100 } })
     $coverage.volumes = 'ok'
   } catch { $coverage.volumes = 'unavailable: mounted volume query failed' }
-  try {
-    $result.disks = @(Get-PhysicalDisk | ForEach-Object {
-      $disk = [ordered]@{ id=[string]$_.DeviceId; health=[string]$_.HealthStatus; media=[string]$_.MediaType; temperatureC=$null; wearPct=$null; uncorrectedErrors=$null }
-      try {
-        $reliability = $_ | Get-StorageReliabilityCounter
-        $temperature = Read-Number $reliability.Temperature
-        if ($temperature -gt 0 -and $temperature -lt 150) { $disk.temperatureC = $temperature }
-        $wear = Read-Number $reliability.Wear
-        if ($null -ne $wear -and $wear -le 100) { $disk.wearPct=$wear }
-        if ($null -ne $reliability.ReadErrorsUncorrected -and $null -ne $reliability.WriteErrorsUncorrected) { $disk.uncorrectedErrors=[double]$reliability.ReadErrorsUncorrected + [double]$reliability.WriteErrorsUncorrected }
-      } catch {}
-      [pscustomobject]$disk
-    })
-    $coverage.disks = 'partial: Windows health available where supported; SMART temperature/wear/errors may need hardware support or privileges'
-  } catch { $coverage.disks = 'unavailable: physical disk provider failed; no privileged retry attempted' }
   $events = @()
   $logResults = @()
   foreach ($logName in @('System','Application')) {
@@ -100,7 +145,14 @@ if ($Deep) {
       $result.battery.designCapacity = Read-Number $reported.DesignCapacity
       $result.battery.fullCapacity = Read-Number $reported.FullChargeCapacity
       $cycles = Read-Number $reported.CycleCount
-      if ($cycles -gt 0) { $result.battery.cycles = $cycles }
+      if ($null -ne $cycles -and $cycles -gt 0) {
+        $result.battery.cycles = [int]$cycles
+        $result.battery.cyclesStatus = 'ok'
+        $result.battery.cyclesSource = 'Windows battery report'
+      } elseif ($null -eq $result.battery.cycles) {
+        $result.battery.cyclesStatus = 'unsupported'
+        $result.battery.cyclesSource = 'WMI BatteryCycleCount & batteryreport (firmware reported 0)'
+      }
       $result.battery.capacitySource = 'Windows battery report; reported capacity units'
       $coverage.capacity = 'ok: selected numeric capacity fields extracted; full temporary report deleted'
     } catch { $coverage.capacity = 'unavailable: capacity report unsupported or access denied' }
