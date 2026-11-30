@@ -1,7 +1,35 @@
 export interface HealthProcess { pid: number; name: string; started: string | null; cpuPct: number | null; memoryBytes: number; responding: boolean | null; }
 export interface HealthVolume { drive: string; totalBytes: number; freeBytes: number; freePct: number; }
-export interface HealthDisk { id: string; health: string; media: string; temperatureC: number | null; wearPct: number | null; uncorrectedErrors: number | null; }
-export interface HealthBattery { present: boolean; count?: number; percent?: number | null; acOnline?: boolean | null; charging?: boolean | null; discharging?: boolean | null; fullCapacity?: number | null; designCapacity?: number | null; capacitySource?: string; cycles?: number | null; }
+// Explicit sensor status lets the dashboard show why a reading is missing instead of faking 0%.
+export type SensorFieldStatus = "ok" | "unsupported" | "permission_denied" | "error" | "stale" | "unavailable";
+export interface HealthDisk {
+  id: string;
+  model?: string | null;
+  health: string;
+  media: string;
+  temperatureC: number | null;
+  wearPct: number | null;
+  uncorrectedErrors: number | null;
+  temperatureStatus?: SensorFieldStatus;
+  wearStatus?: SensorFieldStatus;
+  source?: string;
+  observedAt?: string;
+}
+export interface HealthBattery {
+  present: boolean;
+  count?: number;
+  percent?: number | null;
+  acOnline?: boolean | null;
+  charging?: boolean | null;
+  discharging?: boolean | null;
+  fullCapacity?: number | null;
+  designCapacity?: number | null;
+  capacitySource?: string;
+  cycles?: number | null;
+  cyclesStatus?: SensorFieldStatus;
+  cyclesSource?: string;
+  observedAt?: string;
+}
 export interface HealthLog { log: string; recordId: number; id: number; provider: string; level: number; time: string; }
 export interface HealthIssue { key: string; kbId: string; title: string; severity: "info" | "warning" | "critical"; evidence: string[]; causes: Array<{ label: string; confidence: string; why: string }>; checks: string[]; nextActions: string[]; backwardTrace: string[]; forwardTrace: string[]; status?: string; firstSeen?: string; lastSeen?: string; unverified?: boolean; }
 export interface HealthRisk { key: string; title: string; confidence: string; evidence: string; }
