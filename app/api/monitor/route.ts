@@ -9,6 +9,7 @@ import { freshness, recentHeartbeat } from "@/lib/health/monitor-status.cjs";
 import { publicFailure } from "@/lib/health/monitor-errors.cjs";
 import { approvalFor, assertLocalRequest, readControlBody } from "@/lib/controlSecurity";
 import { recordStartupDiagnostic, sanitizeErrorClass } from "@/lib/health/worker-diagnostics.cjs";
+import { measureBatteryHealth } from "@/lib/health/battery-health.cjs";
 import { randomUUID } from "node:crypto";
 import { agentCompletion } from "@/lib/agentProvider";
 import { redactSecrets } from "@/lib/assistantStore";
@@ -126,6 +127,10 @@ const text = await agentCompletion("You are an advisory system-health analyst. T
       if (!queued.ok) return publicFailure("EXPORT_IN_PROGRESS", 409);
       await store.event("diagnostic", `Queued one-shot sanitized training export (${exportId}).`);
       return Response.json({ ok: true, queued: true, requestId, exportId });
+    }
+    if (body.action === "battery-health") {
+      const battery = await measureBatteryHealth();
+      return Response.json({ ok: battery.status !== "unavailable", battery });
     }
     if (body.action === "clear") { if (body.confirm !== "DELETE MONITORING HISTORY") return publicFailure("INVALID_REQUEST"); await store.clear(); return Response.json({ ok: true }); }
     return publicFailure("INVALID_REQUEST");
