@@ -71,7 +71,6 @@ try {
   $result.powerPlan = @{ id=$planId; name=$planName }
   $coverage.powerPlan = 'ok'
 } catch { $coverage.powerPlan = 'unavailable: active power plan query failed' }
-# Query physical disk health every 30s; SMART temperature/wear may need elevated access on Windows.
 try {
   $diskObsAt = [DateTime]::UtcNow.ToString('o')
   $result.disks = @(Get-PhysicalDisk | ForEach-Object {
@@ -134,6 +133,7 @@ if ($Deep) {
   $coverage.logs = $logResults -join '; '
   if ($result.battery -and $result.battery.present -and $result.battery.count -eq 1) {
     $temporary = $null
+    $gotCap = $false
     try {
       $folder = Join-Path (Get-Location).Path '.ultron\health-tmp'
       [System.IO.Directory]::CreateDirectory($folder) | Out-Null
@@ -142,8 +142,14 @@ if ($Deep) {
       if ($LASTEXITCODE -ne 0) { throw 'Battery report failed' }
       [xml]$report = Get-Content -LiteralPath $temporary -Raw
       $reported = @($report.BatteryReport.Batteries.Battery)[0]
-      $result.battery.designCapacity = Read-Number $reported.DesignCapacity
-      $result.battery.fullCapacity = Read-Number $reported.FullChargeCapacity
+      $dCap = Read-Number $reported.DesignCapacity
+      $fCap = Read-Number $reported.FullChargeCapacity
+      if ($null -ne $dCap -and $dCap -gt 0 -and $null -ne $fCap -and $fCap -ge 0) {
+        $result.battery.designCapacity = $dCap
+        $result.battery.fullCapacity = $fCap
+        $result.battery.capacitySource = 'Windows battery report (XML)'
+        $gotCap = $true
+      }
       $cycles = Read-Number $reported.CycleCount
       if ($null -ne $cycles -and $cycles -gt 0) {
         $result.battery.cycles = [int]$cycles
@@ -151,12 +157,34 @@ if ($Deep) {
         $result.battery.cyclesSource = 'Windows battery report'
       } elseif ($null -eq $result.battery.cycles) {
         $result.battery.cyclesStatus = 'unsupported'
-        $result.battery.cyclesSource = 'WMI BatteryCycleCount & batteryreport (firmware reported 0)'
+        $result.battery.cyclesSource = 'WMI BatteryCycleCount & batteryreport (not reported by battery)'
       }
-      $result.battery.capacitySource = 'Windows battery report; reported capacity units'
-      $coverage.capacity = 'ok: selected numeric capacity fields extracted; full temporary report deleted'
-    } catch { $coverage.capacity = 'unavailable: capacity report unsupported or access denied' }
+      if ($gotCap) { $coverage.capacity = 'ok: selected numeric capacity fields extracted; full temporary report deleted' }
+    } catch {}
     finally { if ($temporary -and [System.IO.File]::Exists($temporary)) { [System.IO.File]::Delete($temporary) } }
+    if (-not $gotCap) {
+      try {
+        $wmiStatic = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData -ErrorAction Stop)
+        $wmiFull = @(Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction Stop)
+        foreach ($sRow in $wmiStatic) {
+          $sInst = if ($sRow.InstanceName) { [string]$sRow.InstanceName } else { $null }
+          $fMatch = if ($sInst) { $wmiFull | Where-Object { [string]$_.InstanceName -eq $sInst } | Select-Object -First 1 } elseif ($wmiStatic.Count -eq 1 -and $wmiFull.Count -eq 1) { $wmiFull[0] } else { $null }
+          if ($fMatch) {
+            $dCap = Read-Number $sRow.DesignedCapacity
+            $fCap = Read-Number $fMatch.FullChargedCapacity
+            if ($null -ne $dCap -and $dCap -gt 0 -and $null -ne $fCap -and $fCap -ge 0) {
+              $result.battery.designCapacity = $dCap
+              $result.battery.fullCapacity = $fCap
+              $result.battery.capacitySource = 'Windows WMI (BatteryStaticData / BatteryFullChargedCapacity)'
+              $coverage.capacity = 'ok: WMI battery capacity fallback used'
+              $gotCap = $true
+              break
+            }
+          }
+        }
+      } catch {}
+      if (-not $gotCap) { $coverage.capacity = 'unavailable: capacity report unsupported or access denied' }
+    }
   }
   $result.deepTime = [DateTime]::UtcNow.ToString('o')
 }

@@ -17,6 +17,7 @@ export interface HealthDisk {
 }
 export interface HealthBattery {
   present: boolean;
+  id?: string | null;
   count?: number;
   percent?: number | null;
   acOnline?: boolean | null;
@@ -24,10 +25,13 @@ export interface HealthBattery {
   discharging?: boolean | null;
   fullCapacity?: number | null;
   designCapacity?: number | null;
+  healthPct?: number | null;
   capacitySource?: string;
   cycles?: number | null;
   cyclesStatus?: SensorFieldStatus;
   cyclesSource?: string;
+  status?: SensorFieldStatus | "no_battery";
+  reason?: string | null;
   observedAt?: string;
 }
 export interface HealthLog { log: string; recordId: number; id: number; provider: string; level: number; time: string; }

@@ -77,7 +77,7 @@ test('PowerShell sensor helper validates supported, unsupported-zero, permission
 
 test('MonitoringDashboard displays explicit battery cycles status, SSD model, temperature, wear, and observedAt', () => {
   const uiSrc = fs.readFileSync(path.join(process.cwd(), 'components', 'MonitoringDashboard.tsx'), 'utf8');
-  assert.match(uiSrc, /cyclesStatus/);
+  assert.match(uiSrc, /Not reported by battery/);
   assert.match(uiSrc, /cyclesSource/);
   assert.match(uiSrc, /temperatureStatus/);
   assert.match(uiSrc, /wearStatus/);
@@ -343,4 +343,139 @@ test('H6.3: read-ssd-smart.ps1 safely overwrites an existing snapshot without le
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Battery health calculations, XML parsing, WMI instance matching, fallback, temp cleanup, and UI contract', async () => {
+  const os = require('node:os');
+  const {
+    computeBatteryHealth,
+    normalizeCycleCount,
+    parseBatteryReportXml,
+    selectWmiBatteryPair,
+    measureBatteryHealth,
+  } = require('../lib/health/battery-health.cjs');
+
+  // 1. Exact rounding, clamping, DesignCapacity=0, and negative values
+  assert.equal(computeBatteryHealth(57488, 48679), 84.7);
+  assert.equal(computeBatteryHealth(50000, 55000), 100);
+  assert.equal(computeBatteryHealth(0, 40000), null);
+  assert.equal(computeBatteryHealth(-1, 40000), null);
+  assert.equal(computeBatteryHealth(50000, -10), null);
+
+  // 2. Cycle count normalization: blank/0/negative -> unsupported, >0 -> numeric
+  assert.deepEqual(normalizeCycleCount(null), { cycles: null, cyclesStatus: 'unsupported' });
+  assert.deepEqual(normalizeCycleCount(''), { cycles: null, cyclesStatus: 'unsupported' });
+  assert.deepEqual(normalizeCycleCount('0'), { cycles: null, cyclesStatus: 'unsupported' });
+  assert.deepEqual(normalizeCycleCount(-5), { cycles: null, cyclesStatus: 'unsupported' });
+  assert.deepEqual(normalizeCycleCount('142'), { cycles: 142, cyclesStatus: 'ok' });
+
+  // 3. Multiple batteries in XML uses first battery
+  const multiXml = `
+    <BatteryReport><Batteries>
+      <Battery><Id>BAT0</Id><DesignCapacity>57488</DesignCapacity><FullChargeCapacity>48679</FullChargeCapacity><CycleCount>0</CycleCount></Battery>
+      <Battery><Id>BAT1</Id><DesignCapacity>30000</DesignCapacity><FullChargeCapacity>15000</FullChargeCapacity><CycleCount>99</CycleCount></Battery>
+    </Batteries></BatteryReport>
+  `;
+  const parsedMulti = parseBatteryReportXml(multiXml);
+  assert.equal(parsedMulti.id, 'BAT0');
+  assert.equal(parsedMulti.healthPct, 84.7);
+  assert.equal(parsedMulti.cycles, null);
+  assert.equal(parsedMulti.cyclesStatus, 'unsupported');
+
+  // 4. WMI instance matching never mixes capacities from different batteries
+  const mismatched = selectWmiBatteryPair(
+    [{ InstanceName: 'ACPI\\BAT0\\1', DesignedCapacity: 57488 }],
+    [{ InstanceName: 'ACPI\\BAT1\\1', FullChargedCapacity: 48679 }],
+  );
+  assert.equal(mismatched, null);
+  const matched = selectWmiBatteryPair(
+    [{ InstanceName: 'ACPI\\BAT0\\1', DesignedCapacity: 57488 }],
+    [{ InstanceName: 'ACPI\\BAT0\\1', FullChargedCapacity: 48679 }],
+  );
+  assert.deepEqual(matched, {
+    id: 'ACPI\\BAT0\\1',
+    designCapacity: 57488,
+    fullCapacity: 48679,
+    healthPct: 84.7,
+  });
+
+  // 5. Primary powercfg XML success + temp file cleanup, WMI fallback, missing battery, and dual failure
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ultron-bat-test-'));
+  try {
+    const primaryRes = await measureBatteryHealth({
+      platform: 'win32',
+      tmpRoot: tmpDir,
+      execFn: async (_file, args) => {
+        const outIdx = args.indexOf('/output');
+        assert.ok(outIdx >= 0);
+        fs.writeFileSync(args[outIdx + 1], multiXml, 'utf8');
+        return { stdout: '' };
+      },
+    });
+    assert.equal(primaryRes.status, 'ok');
+    assert.equal(primaryRes.healthPct, 84.7);
+    assert.equal(primaryRes.capacitySource, 'Windows battery report (XML)');
+    assert.equal(fs.readdirSync(path.join(tmpDir, '.ultron', 'health-tmp')).length, 0);
+
+    // Fallback to WMI when powercfg fails
+    const fallbackRes = await measureBatteryHealth({
+      platform: 'win32',
+      tmpRoot: tmpDir,
+      execFn: async (file) => {
+        if (file.toLowerCase().includes('powercfg')) throw new Error('powercfg failed');
+        return {
+          stdout: JSON.stringify({
+            present: true,
+            count: 1,
+            static: [{ InstanceName: 'BAT0', DesignedCapacity: 57488 }],
+            full: [{ InstanceName: 'BAT0', FullChargedCapacity: 48679 }],
+            cycles: [{ InstanceName: 'BAT0', CycleCount: 0 }],
+          }),
+        };
+      },
+    });
+    assert.equal(fallbackRes.status, 'ok');
+    assert.equal(fallbackRes.healthPct, 84.7);
+    assert.equal(fallbackRes.cycles, null);
+    assert.equal(fallbackRes.capacitySource, 'Windows WMI (BatteryStaticData / BatteryFullChargedCapacity)');
+
+    // Missing physical battery
+    const noBatRes = await measureBatteryHealth({
+      platform: 'win32',
+      tmpRoot: tmpDir,
+      execFn: async (file) => {
+        if (file.toLowerCase().includes('powercfg')) throw new Error('no battery');
+        return { stdout: JSON.stringify({ present: false }) };
+      },
+    });
+    assert.equal(noBatRes.present, false);
+    assert.equal(noBatRes.status, 'no_battery');
+    assert.equal(noBatRes.reason, 'No battery detected');
+
+    // Both methods fail
+    const bothFail = await measureBatteryHealth({
+      platform: 'win32',
+      tmpRoot: tmpDir,
+      execFn: async () => { throw new Error('Access denied'); },
+    });
+    assert.equal(bothFail.status, 'unavailable');
+    assert.equal(bothFail.healthPct, null);
+    assert.match(bothFail.reason, /Access denied/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 6. UI labels, 60s refresh, last-good retention on failure, and no SSD regressions
+  const uiSrc = fs.readFileSync(path.join(process.cwd(), 'components', 'MonitoringDashboard.tsx'), 'utf8');
+  assert.match(uiSrc, /Battery health/);
+  assert.match(uiSrc, /Design capacity/);
+  assert.match(uiSrc, /Full charge capacity/);
+  assert.match(uiSrc, /mWh/);
+  assert.doesNotMatch(uiSrc, /Reported capacity ratio/);
+  assert.match(uiSrc, /Not reported by battery/);
+  assert.match(uiSrc, /No battery detected/);
+  assert.match(uiSrc, /action:\s*"battery-health"/);
+  assert.match(uiSrc, /60000/);
+  assert.match(uiSrc, /Stale: battery refresh failed/);
+  assert.match(uiSrc, /controller counter, not proof of zero physical wear/);
 });
